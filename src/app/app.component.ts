@@ -21,6 +21,7 @@ export class AppComponent implements OnInit, OnDestroy {
   hasRecording = false;
   recordingTime = 0;
   audioUrl: string | null = null;
+  recordingFilename = '';
   isConfirmingDelete = false;
   isSyncing = false;
   syncMessage = 'Syncing...';
@@ -143,6 +144,8 @@ export class AppComponent implements OnInit, OnDestroy {
     this.audioElement.pause();
     if (this.audioUrl) URL.revokeObjectURL(this.audioUrl);
     this.audioUrl = blob ? URL.createObjectURL(blob) : null;
+    const extension = blob?.type.split(';')[0] === 'audio/webm' ? 'webm' : 'mp4';
+    this.recordingFilename = blob ? `memori-${this.cardId}.${extension}` : '';
     this.hasRecording = Boolean(blob);
     this.appState = 'IDLE';
     if (this.audioUrl) {
