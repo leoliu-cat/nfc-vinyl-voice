@@ -27,7 +27,11 @@
     <p class="text-gray-600">The NFC parameter provided is not recognized. Please scan a valid parameter.</p>
   </div>
 
-  <div *ngIf="!isInvalidNfc" class="w-full max-w-md bg-white/50 backdrop-blur-3xl rounded-[2.5rem] shadow-[0_8px_32px_rgba(255,180,180,0.15)] border border-white/60 overflow-hidden z-10 flex flex-col">
+  <div *ngIf="cardUnavailable" role="alert" class="z-10 rounded-2xl bg-white/60 p-6 text-center text-gray-800">
+    <p>The card could not be loaded. Please check your connection and reload the page.</p>
+  </div>
+
+  <div *ngIf="!isInvalidNfc && !cardUnavailable" class="w-full max-w-md bg-white/50 backdrop-blur-3xl rounded-[2.5rem] shadow-[0_8px_32px_rgba(255,180,180,0.15)] border border-white/60 overflow-hidden z-10 flex flex-col">
 
     <!-- Header -->
     <div class="p-6 text-center relative">

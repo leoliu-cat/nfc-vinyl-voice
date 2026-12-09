@@ -1,191 +1,14 @@
-import { Component, OnInit, OnDestroy, ChangeDetectorRef, AfterViewInit, NgZone } from '@angular/core';
+import { Component, OnInit, OnDestroy, ChangeDetectorRef, NgZone } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { DomSanitizer, SafeResourceUrl } from '@angular/platform-browser';
-const API_BASE_URL = "https://api.sharememori.com"; // TODO: 放上您部署好的 Cloudflare Worker 網址
+const API_BASE_URL = 'https://api.sharememori.com';
 
-const isMockMode = () => !API_BASE_URL;
-const LOCAL_STORAGE_PREFIX = "aws_mock_";
-
-const blobToBase64 = (blob: Blob): Promise<string> => {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      resolve(reader.result as string);
-    };
-    reader.onerror = reject;
-    reader.readAsDataURL(blob);
-  });
-};
-
-const base64ToBlob = async (base64: string): Promise<Blob> => {
-  const response = await fetch(base64);
-  const blob = await response.blob();
-  if (blob.type === 'application/octet-stream' || !blob.type) {
-    const isMp4 = base64.includes('audio/mp4');
-    return new Blob([blob], { type: isMp4 ? 'audio/mp4' : 'audio/webm' });
-  }
-  return blob;
-};
-
-const getAudioUrl = async (id: string): Promise<string | null> => {
-  if (!isMockMode()) {
-    try {
-      const res = await fetch(`${API_BASE_URL}/api/audio/${id}`);
-      if (res.ok) {
-        const contentType = res.headers.get('content-type') || '';
-        if (contentType.includes('application/json')) {
-          const data = await res.json();
-          return data.url;
-        } else {
-          // Fallback if the worker returns direct binary
-          const arrayBuffer = await res.arrayBuffer();
-          let actualType = 'audio/mp4';
-          
-          if (arrayBuffer.byteLength >= 4) {
-            const view = new DataView(arrayBuffer);
-            const magic = view.getUint32(0, false);
-            if (magic === 0x1A45DFA3) {
-              actualType = 'audio/webm';
-            }
-          }
-          
-          const blob = new Blob([arrayBuffer], { type: actualType });
-          return URL.createObjectURL(blob);
-        }
-      }
-    } catch (e) {
-      console.error("Failed to fetch from Cloudflare API", e);
-    }
-  }
-
-  const localData = localStorage.getItem(LOCAL_STORAGE_PREFIX + id);
-  if (localData) {
-    try {
-      const blob = await base64ToBlob(localData);
-      return URL.createObjectURL(blob);
-    } catch (e) {
-      console.error("Local retrieval failed", e);
-    }
-  }
-  return null;
-};
-
-const uploadToS3 = async (id: string, blob: Blob): Promise<string> => {
-  if (!isMockMode()) {
-    try {
-      // 透過 Cloudflare Worker 上傳至 S3
-      const mimeType = blob.type || 'audio/mp4';
-      const reqBlob = new Blob([blob], { type: mimeType });
-      const res = await fetch(`${API_BASE_URL}/api/audio/${id}`, {
-        method: 'PUT',
-        body: reqBlob,
-        headers: {
-          'Content-Type': mimeType
-        }
-      });
-      if (res.ok) {
-        return await getAudioUrl(id) as string;
-      }
-    } catch (error: any) {
-      console.error("Cloudflare upload failed, fallback to local", error);
-    }
-  }
-
-  // Fallback / Mock
-  try {
-    const base64 = await blobToBase64(blob);
-    localStorage.setItem(LOCAL_STORAGE_PREFIX + id, base64);
-    return URL.createObjectURL(blob);
-  } catch (e) {
-    throw new Error("Mock storage failed");
-  }
-};
-
-const deleteFromS3 = async (id: string): Promise<void> => {
-  localStorage.removeItem(LOCAL_STORAGE_PREFIX + id);
-
-  if (!isMockMode()) {
-    try {
-      await fetch(`${API_BASE_URL}/api/audio/${id}`, { method: 'DELETE' });
-    } catch (error: any) {
-      console.error("Cloudflare delete failed", error);
-    }
-  }
-};
-
-const saveMetadataToS3 = async (id: string, trackId: string) => {
-  if (isMockMode()) return;
-  try {
-    await fetch(`${API_BASE_URL}/api/metadata/${id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ spotifyTrackId: trackId })
-    });
-  } catch (error) {
-    console.error("Failed to save metadata", error);
-  }
-};
-
-const loadMetadataFromS3 = async (id: string): Promise<string | null> => {
-  if (isMockMode()) return null;
-  try {
-    const res = await fetch(`${API_BASE_URL}/api/metadata/${id}`);
-    if (res.ok) {
-      const data = await res.json();
-      return data.spotifyTrackId || null;
-    }
-  } catch (error: any) {
-    console.error("Failed to load metadata", error);
-  }
-  return null;
-};
-
-// 方案：HMAC 加密簽名防呆機制
-// 此密鑰用來對 ID 進行簽名。在正式環境中，這個 Secret 絕對不可以外洩。
-const NFC_SECRET = 'ministylecards-nfc-secret-key';
-
-// Helper: 將依賴十六進位的簽名轉成 byte array 給 SubtleCrypto 驗證
-function hexToBytes(hex: string): Uint8Array | null {
-  if (!hex || hex.length % 2 !== 0) return null;
-  const bytes = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < hex.length; i += 2) {
-    bytes[i / 2] = parseInt(hex.substring(i, i + 2), 16);
-  }
-  return bytes;
-}
-
-// 驗證 HMAC-SHA256 簽名
-async function verifyHmacSignature(id: string, signatureHex: string): Promise<boolean> {
-  try {
-    const encoder = new TextEncoder();
-    const keyData = encoder.encode(NFC_SECRET);
-    const cryptoKey = await crypto.subtle.importKey(
-      'raw', keyData, { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']
-    );
-    const sigBytes = hexToBytes(signatureHex);
-    if (!sigBytes) return false;
-    
-    return await crypto.subtle.verify('HMAC', cryptoKey, sigBytes, encoder.encode(id));
-  } catch (e) {
-    return false;
+class CardApiError extends Error {
+  constructor(readonly status: number) {
+    super(`Card API returned HTTP ${status}`);
   }
 }
-
-// 開發者工具：在瀏覽器 Console 中你可以執行 window.generateNfcLink("你的任意ID") 
-// 來快速產生帶有合法簽名的測試網址
-(window as any).generateNfcLink = async (id: string) => {
-  const encoder = new TextEncoder();
-  const keyData = encoder.encode(NFC_SECRET);
-  const cryptoKey = await crypto.subtle.importKey(
-    'raw', keyData, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
-  );
-  const signatureBuffer = await crypto.subtle.sign('HMAC', cryptoKey, encoder.encode(id));
-  const signatureHex = Array.from(new Uint8Array(signatureBuffer)).map(b => b.toString(16).padStart(2, '0')).join('');
-  const url = `${window.location.origin}${window.location.pathname}?id=${id}&sig=${signatureHex}`;
-  console.log(`合法寫入網址:\n${url}`);
-  return url;
-};
 
 @Component({
   selector: 'app-root',
@@ -193,7 +16,7 @@ async function verifyHmacSignature(id: string, signatureHex: string): Promise<bo
   imports: [CommonModule, FormsModule],
   templateUrl: './app.component.html'
 })
-export class AppComponent implements OnInit, OnDestroy, AfterViewInit {
+export class AppComponent implements OnInit, OnDestroy {
   appState: 'IDLE' | 'RECORDING' | 'PLAYING_AUDIO' | 'PLAYING_SPOTIFY' = 'IDLE';
   hasRecording = false;
   recordingTime = 0;
@@ -204,7 +27,9 @@ export class AppComponent implements OnInit, OnDestroy, AfterViewInit {
   spotifyTrackId = '0tgVpDi06FyKpA1z0VMD4v';
   isEditingSpotify = false;
   spotifyInput = '';
-  cloudId = 'demo-default';
+  private cardId = '';
+  private cardSignature = '';
+  cardUnavailable = false;
   isSpotifyPlaying = false;
   spotifyController: any = null;
   
@@ -302,64 +127,73 @@ export class AppComponent implements OnInit, OnDestroy, AfterViewInit {
     }, 3000);
   }
 
-  async ngOnInit() {
-    const urlParams = new URLSearchParams(window.location.search);
-    let id = urlParams.get('id');
-    const sig = urlParams.get('sig'); // 獲取 signature
-    
-    // 如果沒有附帶 id，或者是舊的 demo-default (為了讓你在沒有參數時可以測試，這裡保持開放 demo-default)
-    if (!id || id === 'demo-default') {
-       id = 'demo-default';
-       this.cloudId = id;
-    } else {
-       // HMAC 防呆：檢查 URL 上的 ID 與 sig 是否成功匹配
-       if (!sig) {
-          this.isInvalidNfc = true;
-          return; // 沒有帶簽名直接拒絕
-       }
-       
-       const isValid = await verifyHmacSignature(id, sig);
-       if (!isValid) {
-          this.isInvalidNfc = true;
-          return; // 簽名不正確直接拒絕
-       }
-       
-       this.cloudId = id;
+  private async cardRequest(resource: 'audio' | 'metadata', init: RequestInit = {}) {
+    const headers = new Headers(init.headers);
+    headers.set('Authorization', `Bearer ${this.cardSignature}`);
+    const response = await fetch(`${API_BASE_URL}/api/${resource}/${this.cardId}`, {
+      ...init, headers, cache: 'no-store', redirect: 'error',
+    });
+    if (!response.ok && !(resource === 'audio' && !init.method && response.status === 404)) {
+      throw new CardApiError(response.status);
     }
-    
-
-    this.isSyncing = true;
-    
-    const cloudTrackId = await loadMetadataFromS3(this.cloudId);
-    if (cloudTrackId) {
-      this.spotifyTrackId = cloudTrackId;
-    } else {
-      const savedTrack = localStorage.getItem('spotify_track_' + this.cloudId);
-      if (savedTrack) {
-        this.spotifyTrackId = savedTrack;
-      }
-    }
-    this.updateSpotifyUrl();
-
-    const url = await getAudioUrl(this.cloudId);
-    if (url) {
-      this.audioUrl = url;
-      this.hasRecording = true;
-      this.audioElement.src = url;
-      this.audioElement.load();
-    }
-    
-    this.isSyncing = false;
-    this.cdr.detectChanges();
+    return response;
   }
 
-  ngAfterViewInit() {
-    this.loadSpotifyApi();
+  private setRecording(blob: Blob | null) {
+    this.audioElement.pause();
+    if (this.audioUrl) URL.revokeObjectURL(this.audioUrl);
+    this.audioUrl = blob ? URL.createObjectURL(blob) : null;
+    this.hasRecording = Boolean(blob);
+    this.appState = 'IDLE';
+    if (this.audioUrl) {
+      this.audioElement.src = this.audioUrl;
+    } else {
+      this.audioElement.removeAttribute('src');
+    }
+    this.audioElement.load();
+  }
+
+  async ngOnInit() {
+    const params = new URLSearchParams(window.location.search);
+    this.cardId = params.get('id') ?? '';
+    this.cardSignature = params.get('sig') ?? '';
+    if (!/^card-[0-9]{4,12}$/.test(this.cardId) || !/^[a-f0-9]{64}$/.test(this.cardSignature)) {
+      this.isInvalidNfc = true;
+      return;
+    }
+
+    this.isSyncing = true;
+    try {
+      const metadata = await this.cardRequest('metadata');
+      const { spotifyTrackId } = await metadata.json();
+      if (spotifyTrackId) this.spotifyTrackId = spotifyTrackId;
+      this.updateSpotifyUrl();
+
+      const audio = await this.cardRequest('audio');
+      if (audio.ok) {
+        let blob = await audio.blob();
+        // Earlier Workers labelled WebM recordings as MP4.
+        if (blob.type === 'audio/mp4' && blob.size >= 4) {
+          const header = new DataView(await blob.slice(0, 4).arrayBuffer());
+          if (header.getUint32(0) === 0x1a45dfa3) blob = blob.slice(0, blob.size, 'audio/webm');
+        }
+        this.setRecording(blob);
+      }
+    } catch (error) {
+      this.isInvalidNfc = error instanceof CardApiError && error.status === 401;
+      this.cardUnavailable = !this.isInvalidNfc;
+    } finally {
+      this.isSyncing = false;
+      this.cdr.detectChanges();
+    }
+
+    if (!this.isInvalidNfc && !this.cardUnavailable) this.loadSpotifyApi();
   }
 
   ngOnDestroy() {
     if (this.recordingInterval) clearInterval(this.recordingInterval);
     this.audioElement.pause();
+    if (this.audioUrl) URL.revokeObjectURL(this.audioUrl);
   }
 
   async startRecording() {
@@ -420,11 +254,8 @@ export class AppComponent implements OnInit, OnDestroy, AfterViewInit {
           this.cdr.detectChanges();
           
           try {
-            const url = await uploadToS3(this.cloudId, audioBlob);
-            this.audioUrl = url;
-            this.hasRecording = true;
-            this.audioElement.src = url;
-            this.audioElement.load(); // Force the browser to load the new source
+            await this.cardRequest('audio', { method: 'PUT', body: audioBlob });
+            this.setRecording(audioBlob);
             this.triggerToast("Recording saved!");
           } catch (error) {
             console.error("Upload failed", error);
@@ -493,18 +324,16 @@ export class AppComponent implements OnInit, OnDestroy, AfterViewInit {
     this.isSyncing = true;
     this.cdr.detectChanges();
     
-    await deleteFromS3(this.cloudId);
-    
-    this.audioUrl = null;
-    this.hasRecording = false;
-    this.appState = 'IDLE';
-    
-    this.audioElement.pause();
-    this.audioElement.src = '';
-    
-    this.isSyncing = false;
-    this.triggerToast("Recording deleted");
-    this.cdr.detectChanges();
+    try {
+      await this.cardRequest('audio', { method: 'DELETE' });
+      this.setRecording(null);
+      this.triggerToast("Recording deleted");
+    } catch {
+      this.triggerToast("Failed to delete recording");
+    } finally {
+      this.isSyncing = false;
+      this.cdr.detectChanges();
+    }
   }
 
   onPaste(event: ClipboardEvent) {
@@ -515,7 +344,7 @@ export class AppComponent implements OnInit, OnDestroy, AfterViewInit {
     }
   }
 
-  saveSpotifyTrack() {
+  async saveSpotifyTrack() {
     let newId = "";
     if (this.spotifyInput.includes("track/")) {
       const parts = this.spotifyInput.split("track/");
@@ -524,16 +353,28 @@ export class AppComponent implements OnInit, OnDestroy, AfterViewInit {
       newId = this.spotifyInput.trim();
     }
     
-    if (newId) {
+    if (!/^[a-zA-Z0-9]{22}$/.test(newId)) {
+      this.triggerToast("Invalid Spotify link");
+      return;
+    }
+
+    this.isSyncing = true;
+    try {
+      await this.cardRequest('metadata', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ spotifyTrackId: newId }),
+      });
       this.spotifyTrackId = newId;
       this.updateSpotifyUrl();
-      localStorage.setItem('spotify_track_' + this.cloudId, newId);
-      saveMetadataToS3(this.cloudId, newId);
       this.isEditingSpotify = false;
       this.spotifyInput = "";
       this.triggerToast("Spotify track updated!");
-    } else {
-      this.triggerToast("Invalid Spotify link");
+    } catch {
+      this.triggerToast("Failed to save Spotify track");
+    } finally {
+      this.isSyncing = false;
+      this.cdr.detectChanges();
     }
   }
 }

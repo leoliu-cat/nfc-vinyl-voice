@@ -1,154 +1,93 @@
-/**
- * 新架構：Cloudflare Worker (API) + R2 (音檔) + Neon Postgres (Metadata)
- * 
- * 部署與設定步驟：
- * 
- * 1. Cloudflare R2 設定：
- *    - 建立一個 R2 Bucket (例如名稱叫 `sharememori-audio`)
- *    - 在 Worker 的 Settings -> Bindings 新增一個 R2 Bucket binding
- *    - Variable name 填寫 `AUDIO_BUCKET` 並選擇剛剛建好的 Bucket
- * 
- * 2. Neon Database 設定：
- *    - 在 Neon 建立專案與資料庫
- *    - 在控制台執行以下 SQL 建立資料表：
- *      CREATE TABLE recordings (
- *        id VARCHAR(255) PRIMARY KEY,
- *        spotify_track_id VARCHAR(255),
- *        created_at TIMESTAMP DEFAULT NOW()
- *      );
- *    - 複製 Neon 提供的 Connection String (例如: postgresql://user:pass@ep-rest-of-host.region.aws.neon.tech/neondb)
- * 
- * 3. Worker 環境變數 (Settings -> Variables -> Secrets)：
- *    - 新增 `NEON_DATABASE_URL`，貼上 Neon 的 Connection String
- * 
- * 4. 在 Worker 裡需要安裝 neon 的 serverless 套件：
- *    - 若您在本地開發上傳，請先執行：npm install @neondatabase/serverless
- */
+import { neon } from '@neondatabase/serverless';
 
-import { Client } from '@neondatabase/serverless';
+const routes = {
+  audio: ['GET', 'PUT', 'DELETE'],
+  metadata: ['GET', 'PUT'],
+};
+const responseHeaders = {
+  'Cache-Control': 'private, no-store',
+  'X-Content-Type-Options': 'nosniff',
+};
 
 export default {
   async fetch(request, env) {
-    // 處理 CORS 預檢請求
-    if (request.method === "OPTIONS") {
-      return new Response(null, {
-        headers: {
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Methods": "GET, PUT, DELETE, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type",
-          "Access-Control-Max-Age": "86400",
-        },
+    const { pathname } = new URL(request.url);
+    const cors = { Vary: 'Origin' };
+    if (request.headers.get('Origin') === 'https://audio.sharememori.com') {
+      cors['Access-Control-Allow-Origin'] = 'https://audio.sharememori.com';
+    }
+    const respond = (body, status, headers) =>
+      new Response(body, { status, headers: { ...responseHeaders, ...cors, ...headers } });
+    const route = /^\/api\/(audio|metadata)\/(card-[0-9]{4,12})$/.exec(pathname);
+    if (!route) return respond('Not found', 404);
+    const [, resource, id] = route;
+    const method = request.method;
+    if (method === 'OPTIONS') {
+      if (!cors['Access-Control-Allow-Origin']) return respond('Origin not allowed', 403);
+      return respond(null, 204, {
+        'Access-Control-Allow-Methods': routes[resource].join(', '),
+        'Access-Control-Allow-Headers': 'Authorization, Content-Type',
       });
     }
+    if (!routes[resource].includes(method)) {
+      return respond('Method not allowed', 405, { Allow: routes[resource].join(', ') });
+    }
 
-    const { pathname } = new URL(request.url);
-    const id = pathname.split('/').pop();
+    const credential = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.get('Authorization') ?? '');
+    if (!credential) return respond('Invalid card credentials', 401);
 
     try {
-      // ==========================================
-      // [R2 Storage] 音檔相關 API
-      // ==========================================
-      
-      // 取得音檔
-      if (request.method === "GET" && pathname.startsWith("/api/audio/")) {
-        // Option 1: 給 R2 公開存取網址 (需要 Bucket 啟用 Public URL)
-        // return new Response(JSON.stringify({ url: `https://pub-xxxxxx.r2.dev/${id}.mp4` }), { ... });
-        
-        // Option 2: 透過 Worker 直接回傳檔案內容 (較安全但耗費 Worker 記憶體)
-        const object = await env.AUDIO_BUCKET.get(`${id}.mp4`);
-        if (!object) return new Response("Not found", { status: 404 });
-        
-        // 將 Blob/File Buffer 直接回傳給前端
-        return new Response(object.body, {
-          headers: {
-            "Content-Type": "audio/mp4",
-            "Access-Control-Allow-Origin": "*",
-          }
-        });
-      }
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(credential[1]));
+      const signatureHash = Array.from(new Uint8Array(digest), byte =>
+        byte.toString(16).padStart(2, '0')).join('');
+      const sql = neon(env.NEON_DATABASE_URL);
+      const cards = await sql`
+        SELECT 1 FROM nfc_cards WHERE card_id = ${id} AND signature_hash = ${signatureHash}
+      `;
+      if (cards.length === 0) return respond('Invalid card credentials', 401);
 
-      // 上傳音檔
-      if (request.method === "PUT" && pathname.startsWith("/api/audio/")) {
-        // Cloudflare R2 原生 Binding 寫法，乾淨且快速
-        await env.AUDIO_BUCKET.put(`${id}.mp4`, request.body, {
-          httpMetadata: { contentType: 'audio/mp4' }
-        });
-        return new Response(null, { 
-          status: 200,
-          headers: { "Access-Control-Allow-Origin": "*" } 
-        });
-      }
-
-      // 刪除音檔
-      if (request.method === "DELETE" && pathname.startsWith("/api/audio/")) {
-        await env.AUDIO_BUCKET.delete(`${id}.mp4`);
-        return new Response(null, { 
-          status: 200,
-          headers: { "Access-Control-Allow-Origin": "*" } 
-        });
-      }
-
-      // ==========================================
-      // [Neon DB] Metadata 相關 API
-      // ==========================================
-
-      // 連線至 Neon Postgres
-      //const client = new Client(env.NEON_DATABASE_URL);
-      const client = new Client({
-
-        connectionString: env.NEON_DATABASE_URL
-      
-      });
-      await client.connect();
-
-      // 上傳 / 更新 Metadata
-      if (request.method === "PUT" && pathname.startsWith("/api/metadata/")) {
-        const body = await request.json();
-        const spotifyTrackId = body.spotifyTrackId;
-
-        // 使用 UPSERT 語法 (如果 id 存在就更新 track_id，不存在就新增)
-        await client.query(`
-          INSERT INTO recordings (id, spotify_track_id)
-          VALUES ($1, $2)
-          ON CONFLICT (id) DO UPDATE 
-          SET spotify_track_id = EXCLUDED.spotify_track_id
-        `, [id, spotifyTrackId]);
-        
-        await client.end();
-        return new Response(null, { 
-          status: 200,
-          headers: { "Access-Control-Allow-Origin": "*" } 
-        });
-      }
-
-      // 取得 Metadata
-      if (request.method === "GET" && pathname.startsWith("/api/metadata/")) {
-        const res = await client.query('SELECT spotify_track_id FROM recordings WHERE id = $1', [id]);
-        await client.end();
-
-        if (res.rows.length === 0) {
-          return new Response(JSON.stringify({}), {
-            status: 200, // 不拋 404 防止前端報紅錯，回傳空資料
-            headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }
+      if (resource === 'metadata') {
+        if (method === 'GET') {
+          const rows = await sql`SELECT spotify_track_id FROM recordings WHERE id = ${id}`;
+          return Response.json({ spotifyTrackId: rows[0]?.spotify_track_id ?? null }, {
+            headers: { ...responseHeaders, ...cors },
           });
         }
 
-        return new Response(JSON.stringify({ spotifyTrackId: res.rows[0].spotify_track_id }), {
-          status: 200,
-          headers: {
-            "Content-Type": "application/json",
-            "Access-Control-Allow-Origin": "*"
-          }
-        });
+        const metadata = await request.json().catch(() => null);
+        const trackId = metadata?.spotifyTrackId;
+        if (typeof trackId !== 'string' || !/^[a-zA-Z0-9]{22}$/.test(trackId)) {
+          return respond('Invalid Spotify track ID', 400);
+        }
+        await sql`
+          INSERT INTO recordings (id, spotify_track_id) VALUES (${id}, ${trackId})
+          ON CONFLICT (id) DO UPDATE SET spotify_track_id = EXCLUDED.spotify_track_id
+        `;
+        return respond(null, 204);
       }
 
-      return new Response("Not Found", { status: 404, headers: { "Access-Control-Allow-Origin": "*" } });
+      // Keep the existing key so previously uploaded recordings are still available.
+      const key = `${id}.mp4`;
+      if (method === 'GET') {
+        const object = await env.AUDIO_BUCKET.get(key);
+        if (!object) return respond('Not found', 404);
+        return respond(object.body, 200, {
+          'Content-Type': object.httpMetadata?.contentType ?? 'audio/mp4',
+        });
+      }
+      if (method === 'DELETE') {
+        await env.AUDIO_BUCKET.delete(key);
+        return respond(null, 204);
+      }
 
-    } catch (e) {
-      return new Response(e.message, { 
-        status: 500,
-        headers: { "Access-Control-Allow-Origin": "*" } 
-      });
+      const contentType = request.headers.get('Content-Type')?.split(';')[0].trim();
+      if (!request.body || !['audio/mp4', 'audio/webm'].includes(contentType)) {
+        return respond('Unsupported audio format', 415);
+      }
+      await env.AUDIO_BUCKET.put(key, request.body, { httpMetadata: { contentType } });
+      return respond(null, 204);
+    } catch {
+      return respond('Unable to complete request', 500);
     }
-  }
+  },
 };
