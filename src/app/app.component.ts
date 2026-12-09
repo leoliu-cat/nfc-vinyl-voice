@@ -3,6 +3,7 @@ import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { DomSanitizer, SafeResourceUrl } from '@angular/platform-browser';
 const API_BASE_URL = 'https://api.sharememori.com';
+const RECORDING_LIMIT_SECONDS = 120;
 
 class CardApiError extends Error {
   constructor(readonly status: number) {
@@ -19,7 +20,7 @@ class CardApiError extends Error {
 export class AppComponent implements OnInit, OnDestroy {
   appState: 'IDLE' | 'RECORDING' | 'PLAYING_AUDIO' | 'PLAYING_SPOTIFY' = 'IDLE';
   hasRecording = false;
-  recordingTime = 0;
+  remainingRecordingSeconds = RECORDING_LIMIT_SECONDS;
   audioUrl: string | null = null;
   recordingFilename = '';
   isConfirmingDelete = false;
@@ -43,7 +44,8 @@ export class AppComponent implements OnInit, OnDestroy {
   mediaRecorder: MediaRecorder | null = null;
   audioChunks: Blob[] = [];
   audioElement = new Audio();
-  recordingInterval: any;
+  private recordingInterval?: ReturnType<typeof setInterval>;
+  private recordingTimeout?: ReturnType<typeof setTimeout>;
 
   constructor(private sanitizer: DomSanitizer, private cdr: ChangeDetectorRef, private ngZone: NgZone) {
     this.audioElement.onended = () => {
@@ -112,11 +114,7 @@ export class AppComponent implements OnInit, OnDestroy {
     IFrameAPI.createController(element, options, callback);
   }
 
-  formatTime(seconds: number): string {
-    const mins = Math.floor(seconds / 60);
-    const secs = seconds % 60;
-    return `${mins}:${secs.toString().padStart(2, '0')}`;
-  }
+
 
   triggerToast(message: string) {
     this.toastMessage = message;
@@ -194,12 +192,13 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy() {
-    if (this.recordingInterval) clearInterval(this.recordingInterval);
+    this.clearRecordingTimers();
     this.audioElement.pause();
     if (this.audioUrl) URL.revokeObjectURL(this.audioUrl);
   }
 
   async startRecording() {
+    let stream: MediaStream | undefined;
     try {
       this.syncMessage = 'Waking up microphone...';
       this.isSyncing = true;
@@ -221,7 +220,7 @@ export class AppComponent implements OnInit, OnDestroy {
         }
       } catch (e) {}
 
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: {
         echoCancellation: true,
         noiseSuppression: true,
         autoGainControl: true
@@ -250,6 +249,8 @@ export class AppComponent implements OnInit, OnDestroy {
       };
 
       this.mediaRecorder.onstop = () => {
+        this.clearRecordingTimers();
+        this.mediaRecorder?.stream.getTracks().forEach(track => track.stop());
         this.ngZone.run(async () => {
           const actualMimeType = this.mediaRecorder!.mimeType || (this.audioChunks[0] && this.audioChunks[0].type) || 'audio/webm';
           const audioBlob = new Blob(this.audioChunks, { type: actualMimeType });
@@ -273,22 +274,38 @@ export class AppComponent implements OnInit, OnDestroy {
 
       this.mediaRecorder.start();
       this.appState = 'RECORDING';
-      this.recordingTime = 0;
-      this.recordingInterval = setInterval(() => {
-        this.recordingTime++;
-        this.cdr.detectChanges();
-      }, 1000);
+      this.startRecordingCountdown();
     } catch (err) {
+      stream?.getTracks().forEach(track => track.stop());
+      this.isSyncing = false;
       console.error("Microphone access denied", err);
       this.triggerToast("Microphone access denied");
     }
   }
 
+  private startRecordingCountdown() {
+    this.clearRecordingTimers();
+    this.remainingRecordingSeconds = RECORDING_LIMIT_SECONDS;
+    const limitMilliseconds = RECORDING_LIMIT_SECONDS * 1000;
+    const deadline = performance.now() + limitMilliseconds;
+    this.recordingInterval = setInterval(() => {
+      this.remainingRecordingSeconds = Math.max(0, Math.ceil((deadline - performance.now()) / 1000));
+      if (this.remainingRecordingSeconds === 0) this.stopRecording();
+      this.cdr.detectChanges();
+    }, 1000);
+    this.recordingTimeout = setTimeout(() => this.stopRecording(), limitMilliseconds);
+  }
+
+  private clearRecordingTimers() {
+    clearInterval(this.recordingInterval);
+    clearTimeout(this.recordingTimeout);
+  }
+
   stopRecording() {
+    this.clearRecordingTimers();
     if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
       this.mediaRecorder.stop();
       this.mediaRecorder.stream.getTracks().forEach(track => track.stop());
-      clearInterval(this.recordingInterval);
     }
   }
 

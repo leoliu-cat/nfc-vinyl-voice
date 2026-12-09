@@ -132,7 +132,7 @@
       <!-- Recording time -->
       <div *ngIf="appState === 'RECORDING'" class="text-center">
         <span class="text-[#C94F3D] font-mono text-xl">
-          {{formatTime(recordingTime)}}
+          {{remainingRecordingSeconds}} seconds remaining
         </span>
       </div>
 
